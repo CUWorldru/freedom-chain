@@ -1183,6 +1183,19 @@ fn validate_genesis_snapshot_against_pinned_state(
     Ok(())
 }
 
+/// Select a Genesis checkpoint only when it matches the independently pinned
+/// manifest state. Otherwise return the freshly initialized trusted state and
+/// the rejection reason so startup can reseed the checkpoint before replay.
+fn restore_genesis_checkpoint(
+    snapshot: &freedom_storage::StateSnapshot,
+    pinned_genesis_state: &freedom_state::ChainState,
+) -> (freedom_state::ChainState, Option<String>) {
+    match validate_genesis_snapshot_against_pinned_state(snapshot, pinned_genesis_state) {
+        Ok(()) => (snapshot.state.clone(), None),
+        Err(reason) => (pinned_genesis_state.clone(), Some(reason)),
+    }
+}
+
 fn replay_persisted_blocks(
     state: &mut freedom_state::ChainState,
     blocks: &[freedom_types::Block],
@@ -1425,25 +1438,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 snapshot.height, stored_height
             ).into());
         }
-        let snapshot_is_trusted = if snapshot.height == 0 {
-            match validate_genesis_snapshot_against_pinned_state(&snapshot, &state) {
-                Ok(()) => true,
-                Err(reason) => {
-                    // A self-consistent but non-pinned Genesis snapshot is not a
-                    // trust anchor. Keep the freshly initialized manifest state,
-                    // replace the damaged checkpoint, and replay canonical blocks.
-                    eprintln!("SNAPSHOT_REJECTED genesis checkpoint; rebuilding from pinned manifest: {reason}");
-                    false
-                }
+        if snapshot.height == 0 {
+            // A self-consistent but non-pinned Genesis snapshot is not a trust
+            // anchor. Restore from the manifest, reseed, and replay from height 1.
+            let (restored, rejection) = restore_genesis_checkpoint(&snapshot, &state);
+            state = restored;
+            if let Some(reason) = rejection {
+                eprintln!("SNAPSHOT_REJECTED genesis checkpoint; rebuilding from pinned manifest: {reason}");
+                store.save_snapshot(&state, [0; 32])?;
             }
+            1
         } else {
             let checkpoint = store.get_block(snapshot.height)?.ok_or("snapshot checkpoint block missing")?;
             if block_hash(&checkpoint) != snapshot.block_hash || checkpoint.header.state_root != snapshot.state_root {
                 return Err(format!("snapshot checkpoint mismatch at {}", snapshot.height).into());
             }
-            true
-        };
-        if snapshot_is_trusted {
             state = snapshot.state;
             if state.last_block_hash != snapshot.block_hash || state.height != snapshot.height {
                 return Err(format!("snapshot state linkage mismatch at {}", snapshot.height).into());
@@ -1451,9 +1460,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             snapshot.height
                 .checked_add(1)
                 .ok_or_else(|| "snapshot height exceeds u64::MAX".to_string())?
-        } else {
-            store.save_snapshot(&state, [0; 32])?;
-            1
         }
     } else {
         store.save_snapshot(&state, [0;32])?;
@@ -2724,6 +2730,54 @@ mod lifecycle_tests {
         assert_eq!(store.latest_height().unwrap(), 3);
         assert_eq!(recovered.last_block_hash, store.latest_hash().unwrap());
         store.validate_chain_through(3).unwrap();
+    }
+
+    #[test]
+    fn untrusted_genesis_snapshot_falls_back_to_pinned_state_and_replays_canonical_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let pinned = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
+        let mut tampered = pinned.clone();
+        tampered.registry_nonce = 1;
+        assert_ne!(tampered.state_root(), pinned.state_root());
+
+        let mut expected = pinned.clone();
+        let owner = proposer_for_height_round(&expected, 1, 0).unwrap();
+        let key = test_signing_key_for_owner(owner);
+        let (_, block) = build_local_proposal(&expected, owner, &key, 0).unwrap();
+        execute_block(&mut expected, &block).unwrap();
+
+        {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            // Persist a self-consistent but manifest-untrusted Genesis snapshot.
+            store.save_snapshot(&tampered, [0; 32]).unwrap();
+            store.put_block(&block).unwrap();
+            store.validate_chain_through(1).unwrap();
+        }
+
+        let store = ChainStore::open(dir.path()).unwrap();
+        store.bind_genesis_commitment(commitment).unwrap();
+        let snapshot = store.latest_snapshot_at_or_below(1).unwrap().unwrap();
+        let (mut recovered, rejection) = restore_genesis_checkpoint(&snapshot, &pinned);
+        assert!(rejection.as_deref().unwrap().contains("pinned genesis manifest"));
+        assert_eq!(recovered.state_root(), pinned.state_root());
+        assert_eq!(recovered.height, 0);
+
+        // Match startup behavior: replace the rejected checkpoint, then replay
+        // every canonical block from height one.
+        store.save_snapshot(&recovered, [0; 32]).unwrap();
+        let suffix = store.range(1, 1).unwrap();
+        replay_persisted_blocks(&mut recovered, &suffix).unwrap();
+
+        assert_eq!(recovered.height, 1);
+        assert_eq!(recovered.last_block_hash, block_hash(&block));
+        assert_eq!(recovered.state_root(), expected.state_root());
+        let reseeded = store.latest_snapshot_at_or_below(0).unwrap().unwrap();
+        assert_eq!(reseeded.state_root, pinned.state_root());
+        assert_eq!(reseeded.state.state_root(), pinned.state_root());
+        store.validate_chain_through(1).unwrap();
     }
 
     #[test]
