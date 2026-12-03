@@ -2732,6 +2732,87 @@ mod lifecycle_tests {
         store.validate_chain_through(3).unwrap();
     }
 
+    // Exercise independent validator instances and durable stores using the
+    // production proposal/vote/precommit path. This is an in-process protocol
+    // integration test, not a libp2p transport or production deployment test.
+    #[test]
+    fn three_pinned_validators_finalize_and_recover_identical_chain() {
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let mut states: Vec<_> = (0..3)
+            .map(|_| initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap())
+            .collect();
+        let mut protocols: Vec<_> = (1u8..=3).map(|n| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+            ValidatorProtocol::new(hash_bytes(&key.verifying_key().to_bytes()), key)
+        }).collect();
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let stores: Vec<_> = dirs.iter().map(|dir| {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            store.save_snapshot(&states[0], [0; 32]).unwrap();
+            store
+        }).collect();
+
+        for height in 1..=2u64 {
+            let owner = proposer_for_height_round(&states[0], height, 0).unwrap();
+            let key = test_signing_key_for_owner(owner);
+            let (proposal, block) = build_local_proposal(&states[0], owner, &key, 0).unwrap();
+            let hash = block_hash(&block);
+            let votes: Vec<_> = protocols.iter_mut().zip(states.iter())
+                .map(|(protocol, state)| protocol.receive_proposal(state, &proposal).unwrap())
+                .collect();
+
+            let mut precommits = Vec::new();
+            for (protocol, state) in protocols.iter_mut().zip(states.iter()) {
+                let mut forged = votes[0].clone();
+                forged.signature[0] ^= 1;
+                assert!(protocol.receive_vote(state, forged, hash, height, 0).is_err());
+                for (index, vote) in votes.iter().enumerate() {
+                    let ready = protocol.receive_vote(state, vote.clone(), hash, height, 0).unwrap();
+                    assert_eq!(ready, index == 2);
+                }
+                precommits.push(protocol.lock_on_prevote_quorum(state, hash, height, 0, &block).unwrap());
+            }
+
+            for ((protocol, state), store) in protocols.iter_mut().zip(states.iter_mut()).zip(stores.iter()) {
+                let before = state.state_root();
+                assert!(protocol.finalize_if_quorum(state, &block, 0).is_err());
+                assert_eq!(state.state_root(), before);
+                for precommit in &precommits {
+                    protocol.receive_precommit(state, precommit.clone(), hash, height, 0).unwrap();
+                }
+                let committed = protocol.finalize_if_quorum(state, &block, 0).unwrap();
+                assert_eq!(block_hash(&committed), hash);
+                assert_eq!(state.height, height);
+                assert_eq!(state.registry_policy.as_ref(), Some(&manifest.registry_policy));
+                assert_eq!(state.registry_nonce, 0);
+                store.put_block(&committed).unwrap();
+                store.validate_chain_through(height).unwrap();
+                protocol.reset_height();
+            }
+            assert!(states.iter().all(|state| state.state_root() == states[0].state_root()
+                && state.last_block_hash == hash));
+        }
+
+        drop(stores);
+        for dir in &dirs {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            store.validate_tip_metadata().unwrap();
+            let height = store.latest_height().unwrap();
+            let snapshot = store.latest_snapshot_at_or_below(height).unwrap().unwrap();
+            let pinned = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
+            let (mut recovered, rejection) = restore_genesis_checkpoint(&snapshot, &pinned);
+            assert!(rejection.is_none());
+            replay_persisted_blocks(&mut recovered, &store.range(1, height).unwrap()).unwrap();
+            assert_eq!(height, 2);
+            assert_eq!(recovered.state_root(), states[0].state_root());
+            assert_eq!(recovered.last_block_hash, store.latest_hash().unwrap());
+            assert_eq!(recovered.registry_policy.as_ref(), Some(&manifest.registry_policy));
+        }
+    }
+
     #[test]
     fn untrusted_genesis_snapshot_falls_back_to_pinned_state_and_replays_canonical_blocks() {
         let dir = tempfile::tempdir().unwrap();
