@@ -4,9 +4,9 @@ use freedom_network::{
     NetworkMessage, SyncResponse, SyncWireRequest, SyncWireResponse,
 };
 use freedom_primitives::{address_from_public_key, hash_bytes, CHAIN_ID, GENESIS_SUPPLY, Hash, NETWORK_NAME};
-use freedom_runtime::{build_next_block, execute_block, initialize, Mempool, ValidatorProtocol};
+use freedom_runtime::{build_next_block, execute_block, initialize, initialize_with_genesis_commitment, Mempool, ValidatorProtocol};
 use freedom_storage::ChainStore;
-use freedom_types::{Genesis, Validator};
+use freedom_types::{Genesis, GenesisCommitmentManifest, Validator};
 use libp2p::{swarm::SwarmEvent, Multiaddr};
 use libp2p::futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -1166,6 +1166,36 @@ fn validate_snapshot_state_transition(
     Ok(())
 }
 
+fn validate_genesis_snapshot_against_pinned_state(
+    snapshot: &freedom_storage::StateSnapshot,
+    pinned_genesis_state: &freedom_state::ChainState,
+) -> Result<(), String> {
+    if snapshot.height != 0 || snapshot.state.height != 0 {
+        return Err("genesis snapshot height mismatch".into());
+    }
+    if snapshot.block_hash != [0; 32] || snapshot.state.last_block_hash != [0; 32] {
+        return Err("genesis snapshot hash linkage mismatch".into());
+    }
+    let pinned_root = pinned_genesis_state.state_root();
+    if snapshot.state_root != pinned_root || snapshot.state.state_root() != pinned_root {
+        return Err("stored genesis snapshot does not match the pinned genesis manifest".into());
+    }
+    Ok(())
+}
+
+/// Select a Genesis checkpoint only when it matches the independently pinned
+/// manifest state. Otherwise return the freshly initialized trusted state and
+/// the rejection reason so startup can reseed the checkpoint before replay.
+fn restore_genesis_checkpoint(
+    snapshot: &freedom_storage::StateSnapshot,
+    pinned_genesis_state: &freedom_state::ChainState,
+) -> (freedom_state::ChainState, Option<String>) {
+    match validate_genesis_snapshot_against_pinned_state(snapshot, pinned_genesis_state) {
+        Ok(()) => (snapshot.state.clone(), None),
+        Err(reason) => (pinned_genesis_state.clone(), Some(reason)),
+    }
+}
+
 fn replay_persisted_blocks(
     state: &mut freedom_state::ChainState,
     blocks: &[freedom_types::Block],
@@ -1203,28 +1233,184 @@ fn replay_persisted_blocks(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenesisManifestFile {
+    chain_id: u32,
+    network_id: u32,
+    initial_supply: u128,
+    validators: Vec<Validator>,
+    registry_policy: GenesisRegistryPolicyFile,
+    registry_activation_height: u64,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenesisRegistryPolicyFile {
+    policy_id: String,
+    threshold: u16,
+    members: Vec<GenesisRegistryMemberFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GenesisRegistryMemberFile {
+    signer_id: String,
+    public_key: String,
+}
+
+fn decode_fixed_hex_32(value: &str, field: &str) -> Result<[u8; 32], String> {
+    let decoded = hex::decode(value.trim())
+        .map_err(|_| format!("{field} must be 64 hexadecimal characters"))?;
+    decoded.try_into()
+        .map_err(|_| format!("{field} must decode to exactly 32 bytes"))
+}
+
+fn parse_genesis_manifest(bytes: &[u8]) -> Result<GenesisCommitmentManifest, String> {
+    let file: GenesisManifestFile = serde_json::from_slice(bytes)
+        .map_err(|e| format!("invalid genesis manifest JSON: {e}"))?;
+    let policy_id = decode_fixed_hex_32(&file.registry_policy.policy_id, "registry_policy.policy_id")?;
+    let mut members = BTreeMap::new();
+    for member in file.registry_policy.members {
+        let signer_id = decode_fixed_hex_32(&member.signer_id, "registry member signer_id")?;
+        let public_key = decode_fixed_hex_32(&member.public_key, "registry member public_key")?;
+        if hash_bytes(&public_key) != signer_id {
+            return Err("registry member signer_id does not match its public key".into());
+        }
+        if members.insert(signer_id, public_key).is_some() {
+            return Err("genesis manifest contains a duplicate registry signer".into());
+        }
+    }
+    let manifest = GenesisCommitmentManifest {
+        chain_id: file.chain_id,
+        network_id: file.network_id,
+        initial_supply: file.initial_supply,
+        validators: file.validators,
+        registry_policy: freedom_types::RegistryAuthorizationPolicy {
+            policy_id,
+            threshold: file.registry_policy.threshold,
+            members,
+        },
+        registry_activation_height: file.registry_activation_height,
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+fn required_bootstrap_env(name: &str) -> Result<String, String> {
+    std::env::var(name).map_err(|_| format!("required bootstrap setting {name} is missing"))
+}
+
+fn decode_commitment_hex(value: &str) -> Result<Hash, String> {
+    decode_fixed_hex_32(value, "NETWORK_321MORE_GENESIS_COMMITMENT")
+}
+
+fn parse_validator_key_material(material: &[u8]) -> Result<[u8; 32], String> {
+    if material.len() == 32 {
+        return Ok(material.try_into().expect("length checked"));
+    }
+    let encoded = std::str::from_utf8(material)
+        .map_err(|_| "validator key file must contain 32 raw bytes or 64 hex characters".to_string())?
+        .trim();
+    decode_fixed_hex_32(encoded, "validator key file")
+}
+
+fn load_validator_signing_key(path: &str) -> Result<ed25519_dalek::SigningKey, String> {
+    let metadata = std::fs::metadata(path)
+        .map_err(|e| format!("cannot stat validator key file: {e}"))?;
+    if !metadata.is_file() {
+        return Err("validator key path must be a regular file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("validator key file permissions must be 0600 or stricter".into());
+        }
+    }
+    let material = std::fs::read(path)
+        .map_err(|e| format!("cannot read validator key file: {e}"))?;
+    let key_bytes = parse_validator_key_material(&material)?;
+    Ok(ed25519_dalek::SigningKey::from_bytes(&key_bytes))
+}
+
+fn validate_genesis_config_file(path: &str) -> Result<(), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("cannot read genesis manifest {path}: {e}"))?;
+    let manifest = parse_genesis_manifest(&bytes)?;
+    let commitment = manifest.commitment_hash()?;
+    let genesis = Genesis {
+        chain_id: manifest.chain_id,
+        initial_supply: manifest.initial_supply,
+        validators: manifest.validators.clone(),
+    };
+
+    // This initializes an in-memory state only. It does not open storage,
+    // create keys, bind a database, start networking, or enter consensus.
+    let state = initialize_with_genesis_commitment(&genesis, &manifest, &commitment)
+        .map_err(|e| format!("genesis runtime validation failed: {e}"))?;
+    if state.height != 0 || state.registry_network_id != manifest.network_id {
+        return Err("initialized genesis state does not match manifest metadata".into());
+    }
+
+    println!("Genesis configuration: VALID");
+    println!("Chain ID: {}", manifest.chain_id);
+    println!("Network ID: {}", manifest.network_id);
+    println!("Initial supply: {}", manifest.initial_supply);
+    println!("Validators: {}", manifest.validators.len());
+    println!(
+        "Registry authorization: {}/{} signatures",
+        manifest.registry_policy.threshold,
+        manifest.registry_policy.members.len()
+    );
+    println!("Registry activation height: {}", manifest.registry_activation_height);
+    println!("Genesis state root: {}", hex::encode(state.state_root()));
+    println!("Genesis commitment: {}", hex::encode(commitment));
+    println!();
+    println!("IMPORTANT: pin this commitment through an independent trusted release/configuration channel.");
+    println!("Do not treat this locally calculated value as proof that the manifest is authentic.");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let validators: Vec<Validator> = (0u8..3).map(|i| {
-        let key = [i + 1; 32];
-        let public_key = ed25519_dalek::SigningKey::from_bytes(&key).verifying_key().to_bytes();
-        Validator {
-            validator_id: hash_bytes(&public_key),
-            owner: address_from_public_key(&public_key),
-            consensus_key: public_key,
-            stake: 0, unbonding_stake: 0, blocks_proposed: 0, blocks_finalized: 0, missed_votes: 0,
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("genesis-validate") {
+        if args.len() != 2 {
+            return Err("usage: freedom-node genesis-validate <genesis-manifest.json>".into());
         }
-    }).collect();
+        validate_genesis_config_file(&args[1]).map_err(std::io::Error::other)?;
+        return Ok(());
+    }
+    // Consensus parameters and validator membership come only from a strict
+    // manifest whose hash is checked against a separately supplied trust anchor.
+    let manifest_path = required_bootstrap_env("NETWORK_321MORE_GENESIS_MANIFEST")?;
+    let manifest_bytes = std::fs::read(&manifest_path)
+        .map_err(|e| format!("cannot read genesis manifest: {e}"))?;
+    let manifest = parse_genesis_manifest(&manifest_bytes)?;
 
-    let genesis = Genesis { chain_id: CHAIN_ID, initial_supply: GENESIS_SUPPLY, validators };
-    let mut state = initialize(&genesis)?;
-    let validator_index = std::env::var("NETWORK_321MORE_VALIDATOR_INDEX").or_else(|_| std::env::var("FREEDOM_VALIDATOR_INDEX")).ok()
-        .and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    if validator_index >= 3 { return Err("NETWORK_321MORE_VALIDATOR_INDEX must be 0..2".into()); }
+    let trusted_commitment = decode_commitment_hex(
+        &required_bootstrap_env("NETWORK_321MORE_GENESIS_COMMITMENT")?
+    )?;
+    let genesis_commitment = manifest.verify_pinned(&trusted_commitment)?;
+    let genesis = Genesis {
+        chain_id: manifest.chain_id,
+        initial_supply: manifest.initial_supply,
+        validators: manifest.validators.clone(),
+    };
+    let mut state = initialize_with_genesis_commitment(&genesis, &manifest, &trusted_commitment)?;
 
-    let consensus_key = ed25519_dalek::SigningKey::from_bytes(&[(validator_index as u8) + 1; 32]);
-    let validator_id = hash_bytes(&consensus_key.verifying_key().to_bytes());
-    let owner = state.validators.get(&validator_id).ok_or("validator not found")?.owner;
+    let validator_key_path = required_bootstrap_env("NETWORK_321MORE_VALIDATOR_KEY_FILE")?;
+    let consensus_key = load_validator_signing_key(&validator_key_path)?;
+    let consensus_public_key = consensus_key.verifying_key().to_bytes();
+    let validator_index = manifest.validators.iter()
+        .position(|validator| validator.consensus_key == consensus_public_key)
+        .ok_or("validator key is not a member of the pinned genesis validator set")?;
+    let validator_id = hash_bytes(&consensus_public_key);
+    let owner = state.validators.get(&validator_id)
+        .filter(|validator| validator.consensus_key == consensus_public_key)
+        .ok_or("validator key does not match the initialized validator record")?
+        .owner;
     let mut protocol = ValidatorProtocol::new(validator_id, consensus_key.clone());
     let mut blocks: BTreeMap<Hash, freedom_types::Block> = BTreeMap::new();
 
@@ -1232,6 +1418,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Recovery is a hard startup gate: do not construct the network swarm or
     // enter consensus until persisted blocks have replayed and all tip anchors validate.
     let store = ChainStore::open(&db_path)?;
+    store.bind_genesis_commitment(genesis_commitment)?;
     let stored_height = store.latest_height()?;
     store.validate_tip_metadata()
         .map_err(|e| format!("stored tip metadata is inconsistent: {e}"))?;
@@ -1252,22 +1439,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ).into());
         }
         if snapshot.height == 0 {
-            if snapshot.block_hash != [0; 32] || snapshot.state.last_block_hash != [0; 32] {
-                return Err("genesis snapshot hash linkage mismatch".into());
+            // A self-consistent but non-pinned Genesis snapshot is not a trust
+            // anchor. Restore from the manifest, reseed, and replay from height 1.
+            let (restored, rejection) = restore_genesis_checkpoint(&snapshot, &state);
+            state = restored;
+            if let Some(reason) = rejection {
+                eprintln!("SNAPSHOT_REJECTED genesis checkpoint; rebuilding from pinned manifest: {reason}");
+                store.save_snapshot(&state, [0; 32])?;
             }
+            1
         } else {
             let checkpoint = store.get_block(snapshot.height)?.ok_or("snapshot checkpoint block missing")?;
             if block_hash(&checkpoint) != snapshot.block_hash || checkpoint.header.state_root != snapshot.state_root {
                 return Err(format!("snapshot checkpoint mismatch at {}", snapshot.height).into());
             }
+            state = snapshot.state;
+            if state.last_block_hash != snapshot.block_hash || state.height != snapshot.height {
+                return Err(format!("snapshot state linkage mismatch at {}", snapshot.height).into());
+            }
+            snapshot.height
+                .checked_add(1)
+                .ok_or_else(|| "snapshot height exceeds u64::MAX".to_string())?
         }
-        state = snapshot.state;
-        if state.last_block_hash != snapshot.block_hash || state.height != snapshot.height {
-            return Err(format!("snapshot state linkage mismatch at {}", snapshot.height).into());
-        }
-        snapshot.height
-            .checked_add(1)
-            .ok_or_else(|| "snapshot height exceeds u64::MAX".to_string())?
     } else {
         store.save_snapshot(&state, [0;32])?;
         1
@@ -2442,10 +2635,12 @@ mod m484_global_sync_response_budget_tests {
 mod lifecycle_tests {
     use super::*;
 
-    fn test_genesis() -> Genesis {
-        let validators: Vec<Validator> = (0u8..3).map(|i| {
-            let key = [i + 1; 32];
-            let public_key = ed25519_dalek::SigningKey::from_bytes(&key).verifying_key().to_bytes();
+    fn committed_test_genesis() -> (Genesis, GenesisCommitmentManifest) {
+        let keys: Vec<_> = (1u8..=5)
+            .map(|n| ed25519_dalek::SigningKey::from_bytes(&[n; 32]))
+            .collect();
+        let validators: Vec<Validator> = keys.iter().take(3).map(|key| {
+            let public_key = key.verifying_key().to_bytes();
             Validator {
                 validator_id: hash_bytes(&public_key),
                 owner: address_from_public_key(&public_key),
@@ -2457,17 +2652,40 @@ mod lifecycle_tests {
                 missed_votes: 0,
             }
         }).collect();
-        Genesis { chain_id: CHAIN_ID, initial_supply: GENESIS_SUPPLY, validators }
+        let members: BTreeMap<_, _> = keys.iter().map(|key| {
+            let public_key = key.verifying_key().to_bytes();
+            (hash_bytes(&public_key), public_key)
+        }).collect();
+        let genesis = Genesis {
+            chain_id: CHAIN_ID,
+            initial_supply: GENESIS_SUPPLY,
+            validators: validators.clone(),
+        };
+        let manifest = GenesisCommitmentManifest {
+            chain_id: CHAIN_ID,
+            network_id: 1,
+            initial_supply: GENESIS_SUPPLY,
+            validators,
+            registry_policy: freedom_types::RegistryAuthorizationPolicy {
+                policy_id: [9; 32],
+                threshold: 4,
+                members,
+            },
+            registry_activation_height: 0,
+        };
+        (genesis, manifest)
     }
 
     #[test]
-    fn one_node_persists_restarts_recovers_and_continues() {
+    fn one_node_persists_restarts_recovers_and_continues_with_pinned_genesis() {
         let dir = tempfile::tempdir().unwrap();
-        let genesis = test_genesis();
-        let mut state = initialize(&genesis).unwrap();
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let mut state = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
 
         {
             let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
             store.save_snapshot(&state, [0; 32]).unwrap();
 
             // Produce and durably commit two sequential blocks before shutdown.
@@ -2486,6 +2704,7 @@ mod lifecycle_tests {
         // Reopen the same RocksDB directory, load the last available checkpoint,
         // replay the durable suffix, and verify the reconstructed state.
         let store = ChainStore::open(dir.path()).unwrap();
+        store.bind_genesis_commitment(commitment).unwrap();
         let stored_height = store.latest_height().unwrap();
         let snapshot = store.latest_snapshot_at_or_below(stored_height).unwrap()
             .expect("genesis checkpoint must be available");
@@ -2511,5 +2730,311 @@ mod lifecycle_tests {
         assert_eq!(store.latest_height().unwrap(), 3);
         assert_eq!(recovered.last_block_hash, store.latest_hash().unwrap());
         store.validate_chain_through(3).unwrap();
+    }
+
+    // Exercise independent validator instances and durable stores using the
+    // production proposal/vote/precommit path. This is an in-process protocol
+    // integration test, not a libp2p transport or production deployment test.
+    #[test]
+    fn three_pinned_validators_finalize_and_recover_identical_chain() {
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let mut states: Vec<_> = (0..3)
+            .map(|_| initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap())
+            .collect();
+        let mut protocols: Vec<_> = (1u8..=3).map(|n| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[n; 32]);
+            ValidatorProtocol::new(hash_bytes(&key.verifying_key().to_bytes()), key)
+        }).collect();
+        let dirs: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let stores: Vec<_> = dirs.iter().map(|dir| {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            store.save_snapshot(&states[0], [0; 32]).unwrap();
+            store
+        }).collect();
+
+        for height in 1..=2u64 {
+            let owner = proposer_for_height_round(&states[0], height, 0).unwrap();
+            let key = test_signing_key_for_owner(owner);
+            let (proposal, block) = build_local_proposal(&states[0], owner, &key, 0).unwrap();
+            let hash = block_hash(&block);
+            let votes: Vec<_> = protocols.iter_mut().zip(states.iter())
+                .map(|(protocol, state)| protocol.receive_proposal(state, &proposal).unwrap())
+                .collect();
+
+            let mut precommits = Vec::new();
+            for (protocol, state) in protocols.iter_mut().zip(states.iter()) {
+                let mut forged = votes[0].clone();
+                forged.signature[0] ^= 1;
+                assert!(protocol.receive_vote(state, forged, hash, height, 0).is_err());
+                for (index, vote) in votes.iter().enumerate() {
+                    let ready = protocol.receive_vote(state, vote.clone(), hash, height, 0).unwrap();
+                    assert_eq!(ready, index == 2);
+                }
+                precommits.push(protocol.lock_on_prevote_quorum(state, hash, height, 0, &block).unwrap());
+            }
+
+            for ((protocol, state), store) in protocols.iter_mut().zip(states.iter_mut()).zip(stores.iter()) {
+                let before = state.state_root();
+                assert!(protocol.finalize_if_quorum(state, &block, 0).is_err());
+                assert_eq!(state.state_root(), before);
+                for precommit in &precommits {
+                    protocol.receive_precommit(state, precommit.clone(), hash, height, 0).unwrap();
+                }
+                let committed = protocol.finalize_if_quorum(state, &block, 0).unwrap();
+                assert_eq!(block_hash(&committed), hash);
+                assert_eq!(state.height, height);
+                assert_eq!(state.registry_policy.as_ref(), Some(&manifest.registry_policy));
+                assert_eq!(state.registry_nonce, 0);
+                store.put_block(&committed).unwrap();
+                store.validate_chain_through(height).unwrap();
+                protocol.reset_height();
+            }
+            assert!(states.iter().all(|state| state.state_root() == states[0].state_root()
+                && state.last_block_hash == hash));
+        }
+
+        drop(stores);
+        for dir in &dirs {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            store.validate_tip_metadata().unwrap();
+            let height = store.latest_height().unwrap();
+            let snapshot = store.latest_snapshot_at_or_below(height).unwrap().unwrap();
+            let pinned = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
+            let (mut recovered, rejection) = restore_genesis_checkpoint(&snapshot, &pinned);
+            assert!(rejection.is_none());
+            replay_persisted_blocks(&mut recovered, &store.range(1, height).unwrap()).unwrap();
+            assert_eq!(height, 2);
+            assert_eq!(recovered.state_root(), states[0].state_root());
+            assert_eq!(recovered.last_block_hash, store.latest_hash().unwrap());
+            assert_eq!(recovered.registry_policy.as_ref(), Some(&manifest.registry_policy));
+        }
+    }
+
+    #[test]
+    fn untrusted_genesis_snapshot_falls_back_to_pinned_state_and_replays_canonical_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let pinned = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
+        let mut tampered = pinned.clone();
+        tampered.registry_nonce = 1;
+        assert_ne!(tampered.state_root(), pinned.state_root());
+
+        let mut expected = pinned.clone();
+        let owner = proposer_for_height_round(&expected, 1, 0).unwrap();
+        let key = test_signing_key_for_owner(owner);
+        let (_, block) = build_local_proposal(&expected, owner, &key, 0).unwrap();
+        execute_block(&mut expected, &block).unwrap();
+
+        {
+            let store = ChainStore::open(dir.path()).unwrap();
+            store.bind_genesis_commitment(commitment).unwrap();
+            // Persist a self-consistent but manifest-untrusted Genesis snapshot.
+            store.save_snapshot(&tampered, [0; 32]).unwrap();
+            store.put_block(&block).unwrap();
+            store.validate_chain_through(1).unwrap();
+        }
+
+        let store = ChainStore::open(dir.path()).unwrap();
+        store.bind_genesis_commitment(commitment).unwrap();
+        let snapshot = store.latest_snapshot_at_or_below(1).unwrap().unwrap();
+        let (mut recovered, rejection) = restore_genesis_checkpoint(&snapshot, &pinned);
+        assert!(rejection.as_deref().unwrap().contains("pinned genesis manifest"));
+        assert_eq!(recovered.state_root(), pinned.state_root());
+        assert_eq!(recovered.height, 0);
+
+        // Match startup behavior: replace the rejected checkpoint, then replay
+        // every canonical block from height one.
+        store.save_snapshot(&recovered, [0; 32]).unwrap();
+        let suffix = store.range(1, 1).unwrap();
+        replay_persisted_blocks(&mut recovered, &suffix).unwrap();
+
+        assert_eq!(recovered.height, 1);
+        assert_eq!(recovered.last_block_hash, block_hash(&block));
+        assert_eq!(recovered.state_root(), expected.state_root());
+        let reseeded = store.latest_snapshot_at_or_below(0).unwrap().unwrap();
+        assert_eq!(reseeded.state_root, pinned.state_root());
+        assert_eq!(reseeded.state.state_root(), pinned.state_root());
+        store.validate_chain_through(1).unwrap();
+    }
+
+    #[test]
+    fn genesis_snapshot_with_recomputed_root_is_rejected_against_pinned_manifest() {
+        let (genesis, manifest) = committed_test_genesis();
+        let commitment = manifest.commitment_hash().unwrap();
+        let pinned = initialize_with_genesis_commitment(&genesis, &manifest, &commitment).unwrap();
+        let mut tampered_state = pinned.clone();
+        tampered_state.registry_nonce = 1;
+        let tampered_root = tampered_state.state_root();
+        let snapshot = freedom_storage::StateSnapshot {
+            chain_id: u64::from(CHAIN_ID),
+            height: 0,
+            block_hash: [0; 32],
+            state_root: tampered_root,
+            state: tampered_state,
+            certificate: None,
+            finality_validator_set: pinned.active_validator_set.clone(),
+            epoch_transition_certificate: None,
+        };
+
+        // The snapshot is internally self-consistent: its altered Registry nonce
+        // is reflected in its recomputed state root. Only the independently pinned
+        // genesis manifest can identify that it is not the configured genesis.
+        assert_ne!(snapshot.state_root, pinned.state_root());
+        assert_eq!(snapshot.state.state_root(), snapshot.state_root);
+        assert!(validate_genesis_snapshot_against_pinned_state(&snapshot, &pinned)
+            .unwrap_err()
+            .contains("pinned genesis manifest"));
+    }
+}
+
+
+#[cfg(test)]
+mod genesis_bootstrap_config_tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn strict_manifest_json_builds_canonical_registry_policy() {
+        let keys: Vec<_> = (1u8..=5).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let validators: Vec<_> = keys.iter().take(3).map(|key| {
+            let consensus_key = key.verifying_key().to_bytes();
+            Validator {
+                validator_id: hash_bytes(&consensus_key),
+                owner: address_from_public_key(&consensus_key),
+                consensus_key,
+                stake: 0,
+                unbonding_stake: 0,
+                blocks_proposed: 0,
+                blocks_finalized: 0,
+                missed_votes: 0,
+            }
+        }).collect();
+        let members: Vec<_> = keys.iter().map(|key| {
+            let public_key = key.verifying_key().to_bytes();
+            serde_json::json!({
+                "signer_id": hex::encode(hash_bytes(&public_key)),
+                "public_key": hex::encode(public_key),
+            })
+        }).collect();
+        let document = serde_json::json!({
+            "chain_id": CHAIN_ID,
+            "network_id": 1,
+            "initial_supply": GENESIS_SUPPLY,
+            "validators": validators,
+            "registry_policy": {
+                "policy_id": hex::encode([9u8; 32]),
+                "threshold": 4,
+                "members": members,
+            },
+            "registry_activation_height": 0,
+        });
+        let bytes = serde_json::to_vec(&document).unwrap();
+
+        let parsed = parse_genesis_manifest(&bytes).unwrap();
+        assert_eq!(parsed.validators.len(), 3);
+        assert_eq!(parsed.registry_policy.threshold, 4);
+        assert_eq!(parsed.registry_policy.members.len(), 5);
+        assert_ne!(parsed.commitment_hash().unwrap(), [0; 32]);
+    }
+
+    #[test]
+    fn manifest_parser_rejects_bad_signer_identity_and_unknown_fields() {
+        let keys: Vec<_> = (1u8..=5).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let public_key = keys[0].verifying_key().to_bytes();
+        let mut member = serde_json::json!({
+            "signer_id": hex::encode([0xAA; 32]),
+            "public_key": hex::encode(public_key),
+        });
+        let validators: Vec<_> = keys.iter().take(3).map(|key| {
+            let consensus_key = key.verifying_key().to_bytes();
+            Validator {
+                validator_id: hash_bytes(&consensus_key),
+                owner: address_from_public_key(&consensus_key),
+                consensus_key,
+                stake: 0,
+                unbonding_stake: 0,
+                blocks_proposed: 0,
+                blocks_finalized: 0,
+                missed_votes: 0,
+            }
+        }).collect();
+        let document = serde_json::json!({
+            "chain_id": CHAIN_ID,
+            "network_id": 1,
+            "initial_supply": GENESIS_SUPPLY,
+            "validators": validators,
+            "registry_policy": {
+                "policy_id": hex::encode([9u8; 32]),
+                "threshold": 4,
+                "members": [member.clone()],
+            },
+            "registry_activation_height": 0,
+        });
+        assert!(parse_genesis_manifest(&serde_json::to_vec(&document).unwrap()).is_err());
+
+        member["signer_id"] = serde_json::Value::String(hex::encode(hash_bytes(&public_key)));
+        let mut corrected = document;
+        corrected["registry_policy"]["members"] = serde_json::json!([member]);
+        corrected["unexpected"] = serde_json::json!(true);
+        assert!(parse_genesis_manifest(&serde_json::to_vec(&corrected).unwrap()).is_err());
+    }
+
+    #[test]
+    fn validator_key_material_accepts_raw_or_hex_and_rejects_wrong_length() {
+        let raw = [0x2Au8; 32];
+        assert_eq!(parse_validator_key_material(&raw).unwrap(), raw);
+        assert_eq!(
+            parse_validator_key_material(hex::encode(raw).as_bytes()).unwrap(),
+            raw
+        );
+        assert!(parse_validator_key_material(b"abcd").is_err());
+    }
+
+
+    #[test]
+    fn genesis_validate_command_checks_runtime_initialization_offline() {
+        use std::io::Write;
+
+        let keys: Vec<_> = (1u8..=5).map(|n| SigningKey::from_bytes(&[n; 32])).collect();
+        let validators: Vec<_> = keys.iter().take(3).map(|key| {
+            let consensus_key = key.verifying_key().to_bytes();
+            Validator {
+                validator_id: hash_bytes(&consensus_key),
+                owner: address_from_public_key(&consensus_key),
+                consensus_key,
+                stake: 0,
+                unbonding_stake: 0,
+                blocks_proposed: 0,
+                blocks_finalized: 0,
+                missed_votes: 0,
+            }
+        }).collect();
+        let members: Vec<_> = keys.iter().map(|key| {
+            let public_key = key.verifying_key().to_bytes();
+            serde_json::json!({
+                "signer_id": hex::encode(hash_bytes(&public_key)),
+                "public_key": hex::encode(public_key),
+            })
+        }).collect();
+        let document = serde_json::json!({
+            "chain_id": CHAIN_ID,
+            "network_id": 1,
+            "initial_supply": GENESIS_SUPPLY,
+            "validators": validators,
+            "registry_policy": {
+                "policy_id": hex::encode([9u8; 32]),
+                "threshold": 4,
+                "members": members,
+            },
+            "registry_activation_height": 0,
+        });
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(&serde_json::to_vec(&document).unwrap()).unwrap();
+        validate_genesis_config_file(file.path().to_str().unwrap()).unwrap();
     }
 }
